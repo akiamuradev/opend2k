@@ -45,11 +45,13 @@
 #include <map>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include <sstream>
 #include <set>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -66,6 +68,24 @@ int failures = 0;
 std::string uniqueName(const char* base) {
     return std::string(base) + "_" + std::to_string(std::random_device{}()) + "_" +
            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+bool equalNoCase(std::string_view a, std::string_view b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](unsigned char x, unsigned char y) {
+        return std::tolower(x) == std::tolower(y);
+    });
+}
+
+// Keep the requested path on a miss so the loader still reports a missing required file.
+std::string dataFile(const std::string& dir, const std::string& name) {
+    std::string path = d2k::formats::findFileNoCase(dir, name);
+    return path.empty() ? (std::filesystem::path(dir) / name).string() : path;
+}
+
+std::optional<d2k::formats::R16File> loadBaseTileset(const std::string& data) {
+    const std::string path = d2k::formats::findFileNoCase(data, "BLOXBASE.R16");
+    if (path.empty()) return std::nullopt;
+    return d2k::formats::loadR16(path);
 }
 
 // A tiny synthetic NSIS 3 (ANSI, non-solid, stored) installer: SetOutPath $INSTDIR\sub, then
@@ -772,12 +792,12 @@ void testCdImage(const std::string& data) {
 // unpacked from it must equal the installed copy byte for byte.
 void testNsisInstaller(const std::string& data) {
     namespace fs = std::filesystem;
-    const std::string exe = data + "/../../Dune 2000 Gruntmods Edition 1.6.7.exe";
-    if (!fs::exists(exe)) {
+    using namespace d2k::formats;
+    const std::string exe = findFileNoCase(data + "/../..", "Dune 2000 Gruntmods Edition 1.6.7.exe");
+    if (exe.empty()) {
         std::puts("Gruntmods installer not found, skipping NSIS installer test");
         return;
     }
-    using namespace d2k::formats;
     const auto a = nsis::open(exe);
     std::printf("installer: %s\n", a.describe().c_str());
     CHECK(a.unicode && a.layout == nsis::Layout::Chunked64 && a.entrySize == 36 && a.files.size() > 14000);
@@ -785,9 +805,7 @@ void testNsisInstaller(const std::string& data) {
                           "Dune 2000/data/maps/_H5V1.MIS", "Dune 2000/version.txt"};
     auto wanted = [&](const nsis::File& f) {
         for (const char* w : want)
-            if (std::equal(f.path.begin(), f.path.end(), w, w + std::strlen(w),
-                           [](char x, char y) { return std::tolower((unsigned char)x) == std::tolower((unsigned char)y); }))
-                return true;
+            if (equalNoCase(f.path, w)) return true;
         return false;
     };
     const fs::path tmp = fs::temp_directory_path() / uniqueName("d2k_nsis_gruntmods");
@@ -799,9 +817,10 @@ void testNsisInstaller(const std::string& data) {
     CHECK(r.ok && r.files == std::size(want));
     for (const nsis::File& f : a.files) {
         if (!wanted(f)) continue;
-        const std::string rel = f.path.substr(std::strlen("Dune 2000/"));
-        const std::string installed = findFileNoCase((fs::path(data).parent_path() / fs::path(rel).parent_path()).string(),
-                                                     fs::path(rel).filename().string());
+        const fs::path rel = f.path.substr(std::strlen("Dune 2000/"));
+        std::string dir = fs::path(data).parent_path().string();
+        for (const auto& part : rel.parent_path()) dir = dataSubdir(dir, part.string());
+        const std::string installed = findFileNoCase(dir, rel.filename().string());
         CHECK(!installed.empty() && readFile((tmp / f.path).string()) == readFile(installed));
     }
     fs::remove_all(tmp);
@@ -835,9 +854,11 @@ void testFormat80() {
 // D2K_MOVIES_DIR, or the app-managed folder.
 void testVqaMovie(const std::string& data) {
     namespace fs = std::filesystem;
-    std::vector<std::string> dirs = {data + "/../movies"};
+    using d2k::formats::dataSubdir;
+    std::vector<std::string> dirs = {dataSubdir(data + "/..", "movies")};
     if (const char* env = std::getenv("D2K_MOVIES_DIR")) dirs.insert(dirs.begin(), env);
-    if (const char* home = std::getenv("HOME")) dirs.push_back(std::string(home) + "/Library/Application Support/d2k-mac/Dune 2000/Movies");
+    if (const char* home = std::getenv("HOME"))
+        dirs.push_back(dataSubdir(std::string(home) + "/Library/Application Support/d2k-mac/Dune 2000", "Movies"));
     std::string path;
     for (const auto& d : dirs) {
         const std::string p = fs::exists(d) ? d2k::formats::findFileNoCase(d, "T_TITL_E.VQA") : std::string();
@@ -877,14 +898,22 @@ void testVqaMovie(const std::string& data) {
     CHECK(last == 0x22bfd3bb54a08a35ull);
 }
 
+std::string findPs1Cue(const std::string& data, const char* folder) {
+    namespace fs = std::filesystem;
+    const std::string dir = d2k::formats::dataSubdir(data + "/../..", folder);
+    std::string cue, otherCase;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        const std::string ext = e.path().extension().string();
+        if (ext == ".cue") cue = e.path().string();
+        else if (equalNoCase(ext, ".cue")) otherCase = e.path().string();
+    }
+    return cue.empty() ? otherCase : cue;
+}
+
 // A PS1 cutscene (skipped without the disc image game/ps1/*.cue): A_LOSE.STR frame 9.
 void testPs1Movie(const std::string& data) {
-    namespace fs = std::filesystem;
-    const fs::path dir = fs::path(data) / "../../ps1";
-    std::string cue;
-    std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir, ec))
-        if (e.path().extension() == ".cue") cue = e.path().string();
+    const std::string cue = findPs1Cue(data, "ps1");
     if (cue.empty()) {
         std::puts("PS1 disc image not found, skipping STR test");
         return;
@@ -956,11 +985,7 @@ void testPs1SpeechSynthetic() {
 
 // PS1 speech from the Russian disc (skipped without game/ps1/*.cue).
 void testPs1Speech(const std::string& data) {
-    namespace fs = std::filesystem;
-    std::string cue;
-    std::error_code ec;
-    for (const auto& e : fs::directory_iterator(fs::path(data) / "../../ps1", ec))
-        if (e.path().extension() == ".cue") cue = e.path().string();
+    const std::string cue = findPs1Cue(data, "ps1");
     if (cue.empty()) {
         std::puts("PS1 disc image not found, skipping PS1 speech test");
         return;
@@ -990,13 +1015,9 @@ void testPs1Speech(const std::string& data) {
 
 // PS1 3D models (formats/ps1_models.hpp) from both discs when present (game/ps1, game/ps1-en).
 void testPs1Models(const std::string& data) {
-    namespace fs = std::filesystem;
     int discs = 0;
-    for (const char* sub : {"../../ps1", "../../ps1-en"}) {
-        std::string cue;
-        std::error_code ec;
-        for (const auto& e : fs::directory_iterator(fs::path(data) / sub, ec))
-            if (e.path().extension() == ".cue") cue = e.path().string();
+    for (const char* sub : {"ps1", "ps1-en"}) {
+        const std::string cue = findPs1Cue(data, sub);
         if (cue.empty()) continue;
         ++discs;
         using namespace d2k::formats::ps1;
@@ -1120,15 +1141,14 @@ void testCommunitySynthetic() {
 // Community campaigns from the installed Gruntmods data (skipped without it).
 void testCommunityData(const std::string& data) {
     using namespace d2k::formats;
-    const std::string missions = data + "/Missions";
-    if (!std::filesystem::exists(missions + "/WOL_A1.ini")) {
+    const std::string missions = dataSubdir(data, "Missions");
+    if (findFileNoCase(missions, "WOL_A1.ini").empty()) {
         std::puts("Gruntmods community missions not found, skipping community tests");
         return;
     }
     std::vector<CommunityMissionRef> refs;
     for (const auto& e : std::filesystem::directory_iterator(missions)) {
-        const std::string f = e.path().filename().string();
-        if (f.size() < 5 || (f.substr(f.size() - 4) != ".ini" && f.substr(f.size() - 4) != ".INI")) continue;
+        if (!equalNoCase(e.path().extension().string(), ".ini")) continue;
         const MissionIni mi = loadMissionIni(e.path().string());
         refs.push_back({e.path().stem().string(), mi.name, mi.author, mi.sideId, mi.campaignFolder});
     }
@@ -1142,13 +1162,15 @@ void testCommunityData(const std::string& data) {
     const CommunityCampaign* ss = find("Summers' Solstice");
     CHECK(ss && ss->chapters == 4 && ss->steps.size() == 21 && ss->missionCount() == 30 && ss->author == "Fey");
     if (ss && ss->steps.size() == 21) {
-        CHECK((ss->steps[0].stems == std::vector<std::string>{"FEYS01V1", "FEYS01V2"}) && ss->steps[2].bonus);
-        CHECK(ss->steps[2].label == "SBON1" && ss->steps[20].stems.front() == "FEYS18V1" && ss->steps[20].chapter == 4);
+        const std::string_view first[] = {"FEYS01V1", "FEYS01V2"};
+        const auto& stems = ss->steps[0].stems;
+        CHECK(std::equal(stems.begin(), stems.end(), std::begin(first), std::end(first), equalNoCase) && ss->steps[2].bonus);
+        CHECK(ss->steps[2].label == "SBON1" && equalNoCase(ss->steps[20].stems.front(), "FEYS18V1") && ss->steps[20].chapter == 4);
         CHECK(communityRequiredSteps(*ss) == 18);
     }
     const CommunityCampaign* wola = find("War of the Landsraad - Atreides");
     CHECK(wola && wola->steps.size() == 15 && wola->folder == "WarOfTheLandsraad" && wola->side == 0);
-    if (wola && !wola->steps.empty()) CHECK(wola->steps[9].stems.front() == "WOL_A10");  // numeric order
+    if (wola && !wola->steps.empty()) CHECK(equalNoCase(wola->steps[9].stems.front(), "WOL_A10"));  // numeric order
     const CommunityCampaign* wols = find("War of the Landsraad - Sardaukar");
     CHECK(wols && wols->steps.size() == 5);
     const CommunityCampaign* con = find("Coalition of Nobles");
@@ -1157,21 +1179,22 @@ void testCommunityData(const std::string& data) {
     const CommunityCampaign* seq = find("Coalition of Nobles: New Enemies");
     CHECK(seq && seq->steps.size() == 17 && seq->steps[11].missions.size() == 3 && seq->steps.back().bonus);
     const CommunityCampaign* zz = find("Butlerian Jihad: Zone Zero");
-    CHECK(zz && zz->steps.size() == 10 && zz->steps.back().stems.front() == "Butlerian Jihad Zone Zero Z");
+    CHECK(zz && zz->steps.size() == 10 && equalNoCase(zz->steps.back().stems.front(), "Butlerian Jihad Zone Zero Z"));
     CHECK(find("Butlerian Jihad") && find("Butlerian Jihad War Machines") && find("War Of Assassins - Ordos"));
     CHECK(find("WoA Sandstorm - Harkonnen") && find("Rise Of The Mercenaries") && find("AntiFremen"));
     const CommunityCampaign* af = find("AntiFremen");
     CHECK(af && af->steps.size() == 10);  // mission 9 in two parts
     CHECK(!find("Original Campaign"));
     // A mods folder overlay and a colours file of a real mission.
-    const MissionIni wol = loadMissionIni(missions + "/WOL_A10.ini");
+    const MissionIni wol = loadMissionIni(findFileNoCase(missions, "WOL_A10.ini"));
     const std::string mods = missionModsDataDir(data, wol);
     CHECK(!mods.empty() && !findOverlayFile(mods, data, "bin", "Templates.bin").empty());
-    CHECK(findOverlayFile(mods, data, "", "DATA.R16").find("CustomCampaignData") != std::string::npos);
-    {  // not overridden (compare files, not strings: separators differ on Windows)
+    {  // Compare files, not path spelling (case and separators can differ).
         std::error_code ec;
+        CHECK(!mods.empty() && std::filesystem::equivalent(findOverlayFile(mods, data, "", "DATA.R16"),
+                                                          findFileNoCase(mods, "DATA.R16"), ec));
         CHECK(std::filesystem::equivalent(findOverlayFile(mods, data, "bin", "VARS.BIN"),
-                                          findFileNoCase(data + "/bin", "VARS.BIN"), ec));
+                                          findFileNoCase(dataSubdir(data, "bin"), "VARS.BIN"), ec));
     }
     const std::string ccd = customCampaignDir(data, wol.campaignFolder);
     CHECK(!ccd.empty() && !findFileNoCase(findFileNoCase(ccd, "Colours"), wol.coloursFile).empty());
@@ -1487,10 +1510,12 @@ void testLanguageSynthetic() {
 void testLanguageData(const std::string& data) {
     namespace lang = d2k::formats::lang;
     namespace fs = std::filesystem;
+    using d2k::formats::dataSubdir;
     lang::Sources src;
     src.dataDir = data;
-    src.translation = lang::scanTranslation((fs::path(data).parent_path().parent_path() / "ru-pc").string());
-    const auto base = d2k::formats::loadUib(data + "/UI_DATA/Text.UIB");
+    src.translation = lang::scanTranslation(dataSubdir(fs::path(data).parent_path().parent_path().string(), "ru-pc"));
+    const auto base = d2k::formats::loadUib(dataFile(dataSubdir(data, "UI_DATA"), "Text.UIB"));
+    const std::string binDir = dataSubdir(data, "bin");
     struct Want { lang::Id id; const char* ready; };
     const Want wants[] = {{lang::Id::English, "READY"}, {lang::Id::French, "PRET"}, {lang::Id::German, "BEREIT"},
                           {lang::Id::Spanish, "LISTO"}, {lang::Id::RussianPc, "\xC3\xCE\xD2\xCE\xC2\xCE"}};  // ГОТОВО
@@ -1503,8 +1528,8 @@ void testLanguageData(const std::string& data) {
         CHECK(t.find("Ready") && *t.find("Ready") == w.ready);
         CHECK(t.entries.size() >= base.entries.size() && t.entries[0].first == base.entries[0].first);
         CHECK(*t.find("VersionNumber") == *base.find("VersionNumber"));
-        const std::string fnt = r.fontFnt.empty() ? data + "/FONT.FNT" : r.fontFnt;
-        const std::string bin = r.fontBin.empty() ? data + "/bin/FONT.BIN" : r.fontBin;
+        const std::string fnt = r.fontFnt.empty() ? dataFile(data, "FONT.FNT") : r.fontFnt;
+        const std::string bin = r.fontBin.empty() ? dataFile(binDir, "FONT.BIN") : r.fontBin;
         const auto font = d2k::formats::loadFont(fnt, bin);
         CHECK(font.textWidth(*t.find("Ready")) > 20);
         if (r.codepage == 1251) {
@@ -1512,7 +1537,7 @@ void testLanguageData(const std::string& data) {
             CHECK(font.glyphFor(0xC3) && font.glyphFor(0xC3) != font.glyphFor('G') && font.glyphFor(0xFF));
             CHECK(t.find("Survival") && base.find("Survival") && *t.find("Survival") == *base.find("Survival"));
         }
-        const std::string voices = r.voicesDir.empty() ? data + "/GAMESFXEng" : r.voicesDir;
+        const std::string voices = r.voicesDir.empty() ? dataSubdir(data, "GAMESFXEng") : r.voicesDir;
         const std::string atack = d2k::formats::findFileNoCase(voices, "AI_ATACK.AUD");
         CHECK(!atack.empty() && d2k::formats::loadAud(atack).samples.size() > 1000);
         if (w.id != lang::Id::English) CHECK(r.sel.voices == w.id);
@@ -1604,7 +1629,7 @@ void testMissionCompiler(const std::string& data) {
     const std::pair<const char*, const char*> files[] = {{"maps", "_A2V1.MIS"}, {"maps", "_H5V1.MIS"}, {"maps", "_O9V2.MIS"},
                                                          {"Missions", "_FEYS01V1.MIS"}};
     for (const auto& [dir, name] : files) {
-        const std::string src = findFileNoCase(data + "/" + dir, name);
+        const std::string src = findFileNoCase(dataSubdir(data, dir), name);
         if (src.empty()) continue;
         const std::string spec = (tmp / (std::string(name) + ".txt")).string(), out = (tmp / name).string();
         if (!tool("decompile \"" + src + "\" \"" + spec + "\"")) {
@@ -1892,8 +1917,9 @@ void testColourRamp(const std::string& data) {
     rgbToHsv(0x2850D0, h, s, v);
     CHECK(hsvToRgb(h, s, v) == 0x2850D0u);
     // The original ramps: the presets are shade 8 of COLOURS.BIN, and the generated ramp of each base lies close.
-    if (!std::filesystem::exists(data + "/bin/COLOURS.BIN")) return;
-    const HouseColours cols = loadColours(data + "/bin/COLOURS.BIN");
+    const std::string path = findFileNoCase(dataSubdir(data, "bin"), "COLOURS.BIN");
+    if (path.empty()) return;
+    const HouseColours cols = loadColours(path);
     double worst = 0;
     for (int hse = 0; hse < 8; ++hse) {
         CHECK(presetRgb(hse) == rgbaToRgb(cols[std::size_t(hse)][8]));
@@ -1907,6 +1933,73 @@ void testColourRamp(const std::string& data) {
     CHECK(worst < 8.0);
 }
 
+void testGameDataPaths() {
+    using namespace d2k::formats;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / uniqueName("d2k_data_paths");
+    std::error_code ec;
+    const bool created = fs::create_directory(root, ec);
+    CHECK(created);
+    if (!created) return;
+
+    try {
+        const fs::path dataDir = root / "game" / "data";
+        fs::create_directories(dataDir);
+        const std::string data = dataDir.string();
+        CHECK(!loadBaseTileset(data));
+        writeFile(dataDir / "bloxbase.r16", std::string(1, '\0'));  // one empty frame
+        const auto blox = loadBaseTileset(data);
+        CHECK(blox && blox->frames.size() == 1);
+        // A case-insensitive filesystem aliases these names to the same file.
+        if (!fs::exists(dataDir / "BLOXBASE.R16")) {
+            writeFile(dataDir / "BLOXBASE.R16", std::string(2, '\0'));
+            const auto exact = loadBaseTileset(data);
+            CHECK(exact && exact->frames.size() == 2);
+            CHECK(loadR16(dataFile(data, "bloxbase.r16")).frames.size() == 1);
+        } else {
+            std::puts("case-insensitive filesystem, skipping exact-case priority check with two files");
+        }
+
+        writeFile(dataDir / "Maps" / "2play1.map", std::string("\x01\x00\x01\x00\x02\x00\x03\x00", 8));
+        const auto map = loadMap(dataFile(dataSubdir(data, "maps"), "2PLAY1.MAP"));
+        CHECK(map.width == 1 && map.height == 1 && map.cells.size() == 1 && map.cells[0].tile == 2 && map.cells[0].special == 3);
+
+        writeFile(dataDir / "font.fnt", std::string(0x408, '\0'));
+        const std::string fnt = dataFile(data, "FONT.FNT");
+        const std::string missingBin = dataFile(dataSubdir(data, "bin"), "FONT.BIN");
+        bool missingBinReported = false;
+        try {
+            (void)loadFont(fnt, missingBin);
+        } catch (const std::runtime_error& e) {
+            missingBinReported = e.what() == "cannot open " + missingBin;
+        }
+        CHECK(missingBinReported);
+        writeFile(dataDir / "BiN" / "font.bin", std::string(256, 'A'));
+        const auto font = loadFont(fnt, dataFile(dataSubdir(data, "bin"), "FONT.BIN"));
+        CHECK(font.charMap['B'] == 'A');
+
+        const fs::path modsDir = root / "mods";
+        writeFile(dataDir / "DATA.R16", "base");
+        writeFile(modsDir / "data.r16", "mod");
+        fs::create_directory(modsDir / "bIn");
+        writeFile(dataDir / "BiN" / "vars.bin", "vars");
+        CHECK((readFile(findOverlayFile(modsDir.string(), data, "", "DATA.R16")) ==
+               std::vector<std::uint8_t>{'m', 'o', 'd'}));
+        CHECK((readFile(findOverlayFile(modsDir.string(), data, "bin", "VARS.BIN")) ==
+               std::vector<std::uint8_t>{'v', 'a', 'r', 's'}));
+
+        writeFile(root / "PS1" / "alternative.CuE", "");
+        CHECK(fs::path(findPs1Cue(data, "ps1")).filename() == "alternative.CuE");
+        writeFile(root / "PS1" / "preferred.cue", "");
+        CHECK(fs::path(findPs1Cue(data, "ps1")).filename() == "preferred.cue");
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "game data paths: %s\n", e.what());
+        ++failures;
+    }
+    fs::remove_all(root, ec);
+    CHECK(!ec);
+}
+
 int main() {
     using namespace d2k::formats;
 
@@ -1914,6 +2007,7 @@ int main() {
     CHECK(rgb555ToRgba(0x7FFF) == 0xFFFFFFFFu);
     CHECK(rgb555ToRgba(0x7C00) == 0xFF0000FFu);  // pure red -> R byte 0xFF
     testDirIterationNeverThrows();
+    testGameDataPaths();
     testCommunitySynthetic();
     testBuiltinMissionsSynthetic();
     testLocalizedIniSynthetic();
@@ -1936,31 +2030,35 @@ int main() {
     testColourRamp(D2K_GAME_DATA_DIR);
 
     const std::string data = D2K_GAME_DATA_DIR;
-    if (!std::filesystem::exists(data + "/BLOXBASE.R16")) {
+    const auto blox = loadBaseTileset(data);
+    if (!blox) {
         std::puts("game data not found, skipping data tests");
         return failures ? 1 : 0;
     }
 
-    auto blox = loadR16(data + "/BLOXBASE.R16");
-    CHECK(blox.frames.size() == 800);
-    CHECK(blox.frames[0].width == 32 && blox.frames[0].height == 32 && blox.frames[0].bpp == 16);
+    CHECK(blox->frames.size() == 800);
+    CHECK(blox->frames[0].width == 32 && blox->frames[0].height == 32 && blox->frames[0].bpp == 16);
+    const std::string maps = dataSubdir(data, "maps");
+    const std::string bin = dataSubdir(data, "bin");
+    const std::string uiData = dataSubdir(data, "UI_DATA");
+    const std::string gameSfx = dataSubdir(data, "GAMESFX");
 
-    auto sprites = loadR16(data + "/DATA.R16");
+    auto sprites = loadR16(dataFile(data, "DATA.R16"));
     CHECK(sprites.frames.size() == 6555);  // incl. 1450 empty entries
     CHECK(!sprites.palettes.empty());
 
-    auto map = loadMap(data + "/maps/2PLAY1.MAP");
+    auto map = loadMap(dataFile(maps, "2PLAY1.MAP"));
     CHECK(map.width == 64 && map.height == 64);
     for (const auto& c : map.cells) CHECK(c.tile < 800);
 
     // Skirmish maps take their tileset from _SPAWN.MIS; campaign missions have their own.
-    auto spawn = loadMis(findFileNoCase(data + "/maps", "_SPAWN.MIS"));
+    auto spawn = loadMis(dataFile(maps, "_SPAWN.MIS"));
     CHECK(spawn.tileset == "Bloxbgbs" && spawn.tileAttributes == "tileatr3");
-    auto h5 = loadMis(findFileNoCase(data + "/maps", "_H5V1.MIS"));
+    auto h5 = loadMis(dataFile(maps, "_H5V1.MIS"));
     CHECK(h5.tileset == "BLOXICE");
 
     // Templates.bin: art tables must account for exactly every DATA.R16 frame.
-    auto t = loadTemplates(data + "/bin/Templates.bin");
+    auto t = loadTemplates(dataFile(bin, "Templates.bin"));
     const auto& b = t.bin;
     CHECK(b.unitCount == 30 && b.buildingCount == 62);
     CHECK(std::string(b.unitNames[0]) == "LIGHT INF");
@@ -1968,47 +2066,47 @@ int main() {
     CHECK(t.buildingAnimationFirstFrame[b.buildingCount - 1] + b.buildingAnimationFrames[b.buildingCount - 1] ==
           static_cast<int>(sprites.frames.size()));
 
-    auto td = loadTileData(data + "/bin/TILEDATA.BIN");
-    auto colours = loadColours(data + "/bin/COLOURS.BIN");
+    auto td = loadTileData(dataFile(bin, "TILEDATA.BIN"));
+    auto colours = loadColours(dataFile(bin, "COLOURS.BIN"));
     CHECK((colours[0][15] >> 24) == 0xFF);
     (void)td;
 
-    auto armour = loadArmour(data + "/bin/ARMOUR.BIN");
+    auto armour = loadArmour(dataFile(bin, "ARMOUR.BIN"));
     CHECK(armour.warheadCount == 14 && armour.armourNames[5] == "HEAVY");
-    auto speed = loadSpeed(data + "/bin/SPEED.BIN");
+    auto speed = loadSpeed(dataFile(bin, "SPEED.BIN"));
     CHECK(speed.speedTypeNames[0] == "Infantry" && speed.values[2][2] > 0.49f && speed.values[2][2] < 0.51f);
 
-    auto ui = loadR16(data + "/UI_ENG.R16", R16Layout::Ui);
+    auto ui = loadR16(dataFile(data, "UI_ENG.R16"), R16Layout::Ui);
     CHECK(ui.frames.size() == 55);
 
-    auto font = loadFont(data + "/FONT.FNT", data + "/bin/FONT.BIN");
+    auto font = loadFont(dataFile(data, "FONT.FNT"), dataFile(bin, "FONT.BIN"));
     CHECK(font.height == 14 && font.firstChar == 33 && font.glyphFor('A') != nullptr);
     CHECK(font.glyphFor(' ') == nullptr);
 
-    auto rs = SoundArchive::load(data + "/GAMESFX/SOUND.RS");
+    auto rs = SoundArchive::load(dataFile(gameSfx, "SOUND.RS"));
     CHECK(rs.size() == 57);
-    auto samples = loadUib(data + "/UI_DATA/samples.uib");
+    auto samples = loadUib(dataFile(uiData, "samples.uib"));
     CHECK(samples.entries.size() == 327 && samples.entries[1].first == "S_BAZOOKA");
     auto bazooka = rs.clip(samples.entries[1].second + ".wav");  // sample id 1 = S_BAZOOKA
     CHECK(bazooka.sampleRate > 0 && bazooka.samples.size() > 1000);
 
-    auto clip = loadAud(data + "/GAMESFX/A_ESEL1.AUD");
+    auto clip = loadAud(dataFile(gameSfx, "A_ESEL1.AUD"));
     CHECK(clip.sampleRate == 22050 && clip.samples.size() > 20000);
 
     // Front-end page scripts (re/notes/campaign-flow.md).
-    auto score1 = loadUil(data + "/UI_DATA/score_1.uil");
+    auto score1 = loadUil(dataFile(uiData, "score_1.uil"));
     const UilWidget* ourUnits = score1.find("ourUnitCasualty");
     CHECK(ourUnits && ourUnits->kind == "TEXTBOX" && ourUnits->suffix == "_L" && ourUnits->x == 375 && ourUnits->y == 40);
     CHECK(ourUnits && ourUnits->field(3) == "Red" && ourUnits->commands().size() == 1);
     const UilWidget* cont = score1.find("continue");
     CHECK(cont && cont->kind == "BUTTON" && cont->field(7) == "rBut4_up" && cont->commands().front() == "BackMenu");
     CHECK(score1.widgets.front().kind == "BACKGROUND" && score1.widgets.front().name == "scoreui");
-    auto globe = loadUil(data + "/UI_DATA/Globe.uil");
+    auto globe = loadUil(dataFile(uiData, "Globe.uil"));
     CHECK(globe.widgets.size() == 7);  // BACKGROUND, title, 5 buttons (the orphan GROUPBOX body is skipped)
     CHECK(globe.find("next") && globe.find("next")->commands().front() == "NextMission");
-    auto menus = parseMenus(readFile(data + "/UI_DATA/menus.uib"));
+    auto menus = parseMenus(readFile(dataFile(uiData, "menus.uib")));
     CHECK(menus["GLOBE"] == "Globe" && menus["SCORE_SINGLE"] == "score_1" && menus["MVE_ATREIDES1"] == "AMis1");
-    auto uiColours = parseUiColours(readFile(data + "/UI_DATA/colours.uib"));
+    auto uiColours = parseUiColours(readFile(dataFile(uiData, "colours.uib")));
     CHECK(uiColours.size() == 51 && uiColours["JHighLightText"] == 0xcfa76fu && uiColours["White"] == 0xffffffu);
 
     testNsisInstaller(data);
